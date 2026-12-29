@@ -21,11 +21,24 @@ cat > "$T/bin/docker" <<'STUB'
 printf '%s\n' "${0##*/} $*" >> "$LOG"
 case "${0##*/} ${1:-}" in
   'podman info') echo true ;;
-  'podman machine'|'colima ssh') echo vm-private ;;
+  'podman machine') [ "$2" != ssh ] || echo vm-private ;;
+  'colima ssh') echo vm-private ;;
+  *' build')
+    file='' context=''
+    while [ $# -gt 0 ]; do
+      case "$1" in -f) file=$2; shift ;; -t) shift ;; *) context=$1 ;; esac
+      shift
+    done
+    # Unlike Podman, Docker does not look for a Containerfile by itself.
+    [ -n "$file" ] || file="$context/Dockerfile"
+    if [ "$file" = - ]; then cat >/dev/null; elif [ ! -f "$file" ]; then echo "no $file" >&2; exit 1; fi ;;
   *' inspect') echo 10.0.0.2 ;;
   *' --version') echo 'Docker version 29.0.0' ;;
   *' run')
     [ "$2" != -d ] || exit 0    # Podman's gateway
+    for a in "$@"; do
+      case "$a" in *:/probe) echo 1000:1000; touch "${a%:/probe}/file"; exit ;; esac
+    done
     while [ $# -gt 0 ] && [ "$1" != -w ]; do shift; done
     cd "$2" && exec bash -c "$SESSION" ;;
 esac
@@ -83,6 +96,17 @@ quiet() {  # WHAT
 }
 
 test_script() {
+  new_repo
+  case "$source" in
+    *docker*) session true setup ;;
+    *) session true setup "$H/code" ;;
+  esac
+  if [ "$rc" -eq 0 ] && [ "$(grep -c ' build ' "$LOG")" -eq 2 ]; then
+    ok 'setup builds both images'
+  else
+    bad "setup builds both images (status $rc)"
+  fi
+
   new_repo
   session 'echo change >> f; mkdir d; echo x > d/HEAD'
   quiet 'an ordinary session gives no warning'

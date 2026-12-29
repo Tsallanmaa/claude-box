@@ -316,7 +316,7 @@ asyncio.run(main())
 PROXY
   # The gateway's user must be able to read these, whatever your umask is.
   chmod 644 "$CONF_DIR/gateway/entry.sh" "$CONF_DIR/gateway/web-proxy.py"
-  docker build "$@" -t "$GW_IMAGE" "$CONF_DIR/gateway"
+  docker build "$@" -t "$GW_IMAGE" -f "$CONF_DIR/gateway/Containerfile" "$CONF_DIR/gateway"
 }
 
 write_allow_file() {
