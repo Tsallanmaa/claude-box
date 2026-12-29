@@ -45,6 +45,12 @@ case "${0##*/} ${1:-}" in
   *' --version') echo 'Docker version 29.0.0' ;;
   *' run')
     for a in "$@"; do
+      case "$a" in */claude-box-probe.*/config:ro)
+        d=${a%%/config:*}
+        echo x > "$d/ok"
+        [ -z "${LEAK:-}" ] || echo x >> "$d/config"
+        exit ;;
+      esac
       case "$a" in *:/probe) echo 1000:1000; touch "${a%:/probe}/file"; exit ;; esac
     done
     detached=false name=
@@ -190,6 +196,64 @@ test_script() {
   session 'echo "exec id" >> .git/rebase-merge/git-rebase-todo; rm .git/HEAD; mkfifo .git/HEAD' --allow-commits
   reports 'a named pipe as .git/HEAD does not hang the check' "$repo/.git/rebase-merge/git-rebase-todo"
 
+  new_repo
+  git -C "$repo" config include.path ../conf/inc
+  git -C "$repo" config core.hooksPath tools/hooks
+  session 'ls -d conf/inc tools/hooks > seen'
+  quiet 'missing files that git settings name give no warning'
+  expect 'they exist during the session' [ "$(grep -c . "$repo/seen")" -eq 2 ]
+  expect 'the settings file is read-only' logged "-v $repo/conf/inc:$repo/conf/inc:ro "
+  expect 'the hooks folder is read-only' logged "-v $repo/tools/hooks:$repo/tools/hooks:ro "
+  expect 'and are gone afterwards' [ ! -e "$repo/conf" -a ! -e "$repo/tools" ]
+
+  new_repo
+  rmdir "$repo/.git/branches" 2>/dev/null
+  find "$repo/.git" | sort > "$T/before"
+  session true --allow-commits
+  expect 'legacy remotes are read-only' logged "-v $repo/.git/remotes:$repo/.git/remotes:ro -v $repo/.git/branches:$repo/.git/branches:ro "
+  find "$repo/.git" | sort > "$T/after"
+  expect '--allow-commits leaves nothing behind in .git' cmp "$T/before" "$T/after"
+
+  new_repo
+  session 'mkdir sub; ln -s /nowhere sub/.git'
+  session true
+  expect 'explains a planted link before refusing it' refused 'since the last session'
+
+  # This process is alive and has claude-box in its command, but started at another time.
+  new_repo
+  mkdir -p "$H/.config/claude-box/state/active"
+  printf '%s\n' claude-box "$repo" start=1 'single x' > "$H/.config/claude-box/state/active/$$"
+  session true
+  quiet 'a reused process id does not lock a repository'
+
+  new_repo
+  background 'touch started; until [ -e stop ]; do sleep 0.1; done'
+  until_true exists "$repo/started"
+  expect 'test setup: the container runs' exists "$BOXES/claude-box-$pid"
+  kill -9 "$pid"
+  wait "$pid" 2>/dev/null
+  expect 'the container of a killed session is removed' until_true missing "$BOXES/claude-box-$pid"
+  touch "$repo/stop"
+
+  # As if the disk ignored case.
+  new_repo
+  sed 's/^ignores_case() .*/ignores_case() { true; }/' "$source" > "$T/run/claude-box-nocase"
+  chmod +x "$T/run/claude-box-nocase"
+  script="$T/run/claude-box-nocase"
+  session true --allow-commits
+  quiet 'ignored case: --allow-commits works if mounts hold'
+  LEAK=1 session true --allow-commits
+  expect 'ignored case: --allow-commits is refused if they do not' refused 'ignores case'
+  expect 'the test file is removed' [ -z "$(find "$repo/.git" -name 'claude-box-probe*')" ]
+  session 'git config branch.main.remote origin; git config branch.main.merge refs/heads/main'
+  quiet 'ignored case: branch tracking gives no warning'
+  session 'git config core.fsmonitor x'
+  reports 'ignored case: reports changed git settings' "$repo/.git/config"
+  new_repo
+  session 'echo x > .git/hooks/pre-commit'
+  reports 'ignored case: reports a changed hook' "$repo/.git/hooks/pre-commit"
+  script="$T/run/claude-box"
+
   local first second pid i
   for first in claude-box other-name; do
     for second in claude-box claude-box-x other-name; do
@@ -225,6 +289,7 @@ until_true() {  # COMMAND...
   until "$@"; do i=$((i + 1)); [ "$i" -lt 150 ] || return 1; sleep 0.1; done
 }
 exists() { [ -e "$1" ]; }
+missing() { [ ! -e "$1" ]; }
 boxes() { find "$BOXES" -name 'claude-box-[0-9]*' | wc -l | tr -d ' '; }
 all_ended() {
   local state="$H/.config/claude-box/state"

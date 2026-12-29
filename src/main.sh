@@ -441,8 +441,8 @@ scan() {
 
 is_bare_repo() { [ -e "$1/commondir" ] || { [ -e "$1/objects" ] && [ -e "$1/refs" ]; }; }
 
-# NUL-separated: files and folders that this repository's git settings load
-# hooks or more settings from.
+# NUL-separated: files (f) and folders (d) that this repository's git settings
+# load hooks or more settings from, after that letter.
 config_paths() {
   local v origin kv base
   v=$(git -C "$1" config --type=path --get core.hooksPath || true)
@@ -450,7 +450,7 @@ config_paths() {
     case "$v" in /*) ;; *) v="$1/$v" ;; esac
     v=${v%/}
     case "$v" in */_) v=${v%/_} ;; esac      # husky: .husky/_ runs the files in .husky
-    printf '%s\0' "$v"
+    printf 'd%s\0' "$v"
   fi
   while IFS= read -r -d '' origin && IFS= read -r -d '' kv; do
     v=${kv#*"$NL"}
@@ -463,47 +463,116 @@ config_paths() {
       /*) ;;
       *) v="$base/$v" ;;
     esac
-    printf '%s\0' "$v"
+    printf 'f%s\0' "$v"
   done < <(git -C "$1" config -z --show-origin --get-regexp '^include(if\..*)?\.path$' 2>/dev/null)
 }
 
-# Protect what config_paths lists if it lies in a mounted repository, and
-# remember it for the check at the end.
-protect_config_paths() {
-  local p dir loc target r
-  while IFS= read -r -d '' p; do
+# Create PATH and the folders above it, because only an existing path can be
+# protected. What is still empty at the end is removed again.
+make_missing() {  # d|f PATH
+  [ ! -L "$2" ] || die "$2 is a symbolic link to something that does not exist, so it cannot be protected"
+  [ ! -e "$2" ] || return 0
+  make_missing d "${2%/*}"
+  if [ "$1" = d ]; then mkdir -- "$2"; else : > "$2"; fi || die "could not create $2, which has to exist to be protected"
+  made+=("$2")
+}
+
+# Find what config_paths lists in the mounted repositories, for the checks and
+# for protect_config_paths.
+find_config_paths() {
+  local rec p head rest dir loc
+  while IFS= read -r -d '' rec; do
+    p=${rec#?}
     check_path "$p"
-    loc=$p
-    if dir=$(cd -- "${p%/*}" 2>/dev/null && pwd -P); then loc="$dir/${p##*/}"; fi
+    # Resolve the part that exists.
+    head=${p%/*} rest="/${p##*/}"
+    until [ -d "${head:-/}" ]; do rest="/${head##*/}$rest"; head=${head%/*}; done
+    dir=$(cd -- "${head:-/}" 2>/dev/null && pwd -P) || dir=$head
+    loc="${dir%/}$rest"
+    case "$rest/" in */./*|*/../*)
+      if [ -d "$p" ]; then
+        loc=$(cd -- "$p" && pwd -P)
+      else
+        warn "your git settings use $p, which does not exist and cannot be protected"
+        continue
+      fi ;;
+    esac
+    ! root_of "$loc" >/dev/null || watch+=("$loc")
+    config_locs+=("${rec:0:1}$loc")
+  done < <(config_paths "$1")
+}
+
+protect_config_paths() {
+  local rec loc target r
+  for rec in ${config_locs[@]+"${config_locs[@]}"}; do
+    loc=${rec#?}
     r=$(root_of "$loc") || r=''
-    [ -z "$r" ] || watch+=("$loc")
     target=$loc
     if [ -d "$loc" ]; then
       target=$(cd -- "$loc" && pwd -P)
     elif [ -L "$loc" ]; then
       [ -z "$r" ] || warn "$loc is a symbolic link that your git settings use, so it stays writable"
       continue
+    elif [ ! -e "$loc" ] && [ -n "$r" ]; then
+      make_missing "${rec:0:1}" "$loc"
     fi
     r=$(root_of "$target") || continue
-    [ -e "$target" ] || continue
     pin_parents "$r" "$target"
     add_mount "$target" ro
-  done < <(config_paths "$1")
+  done
+}
+
+# Does the disk ignore case, as it usually does on a Mac? Then .git/CONFIG is
+# .git/config too.
+ignores_case() { [ "$1/.GIT" -ef "$1/.git" ]; }
+
+# A read-only mount covers one spelling of a name. On a disk that ignores case,
+# another spelling may lead around it. Whether it does depends on how the VM
+# shares files, so try it on a file that does not matter.
+check_case() {  # ROOT
+  local reached=false
+  [ -d "$1/.git" ] && ignores_case "$1" || return 0
+  probe=$(mktemp -d "$1/.git/claude-box-probe.XXXXXX") || die "could not create a folder in $1/.git"
+  : > "$probe/config"
+  # shellcheck disable=SC2016
+  @ENGINE@ run --rm --network none \
+#@if podman
+    --userns=keep-id:uid=1000,gid=1000 \
+#@end
+#@if docker
+    --pull=never ${selinux[@]+"${selinux[@]}"} \
+#@end
+#@if colima
+    --pull=never \
+#@end
+    --cap-drop=ALL --security-opt=no-new-privileges \
+    -v "$probe:$probe" -v "$probe/config:$probe/config:ro" --entrypoint /bin/sh "$IMAGE" \
+    -c 'echo x > "$0/ok"; { echo x >> "$0/CONFIG"; rm -f "$0/CONFIG"; } 2>/dev/null; exit 0' "$probe" >&2 || true
+  [ -s "$probe/ok" ] || die "could not check whether .git can be protected in $1. Leave out --allow-commits."
+  if [ -s "$probe/config" ] || [ ! -e "$probe/config" ]; then reached=true; fi
+  remove_probe
+  ! $reached || die "--allow-commits is not safe in $1: its disk ignores case, and the container can change protected files under names such as .git/CONFIG. Leave it out, or move the repository to a case-sensitive volume."
+}
+remove_probe() {
+  [ -n "$probe" ] || return 0
+  rm -f -- "${probe:?}/config" "${probe:?}/ok"
+  rmdir -- "$probe" 2>/dev/null || true
+  probe=
 }
 
 # --allow-commits: .git is writable except for everything that can name a
-# program or point git at other settings. Missing pieces are created, because
-# only an existing path can be protected.
+# program, point git at other settings or (remotes and branches, which old
+# versions of git used) change where a push goes.
 open_gitdir() {
   local g=$1 f
-  for f in config config.worktree hooks modules worktrees; do
+  for f in config config.worktree hooks modules worktrees remotes branches; do
     [ ! -L "$g/$f" ] || die "$g/$f is a symbolic link, so it cannot be protected. Leave out --allow-commits for this repository."
   done
   [ -f "$g/config" ] || die "$g has no config file"
-  mkdir -p "$g/hooks" "$g/modules" "$g/worktrees"
-  [ -e "$g/config.worktree" ] || : > "$g/config.worktree"   # ignored unless switched on
+  for f in hooks modules worktrees remotes branches; do make_missing d "$g/$f"; done
+  make_missing f "$g/config.worktree"     # ignored unless switched on
   add_mount "$g" rw
-  for f in config config.worktree hooks modules worktrees; do add_mount "$g/$f" ro; done
+  for f in config config.worktree hooks modules worktrees remotes branches; do add_mount "$g/$f" ro; done
   # A commondir file would redirect git to other settings. This one points to
   # the directory itself, which changes nothing, and is removed at the end.
   placeholders+=("$g")
@@ -548,8 +617,6 @@ protect_tree() {
     pin_parents "$root" "$s"
     if [ -e "$s/.git" ]; then add_mount "$s" rw; else add_mount "$s" ro; fi
   done < <(safe_git -C "$root" ls-files -s -z 2>/dev/null | tr '\0\n' '\n\0' | LC_ALL=C grep -a '^160000 ' | tr '\n\0' '\0\n')
-
-  protect_config_paths "$root"
 }
 
 # --- finding planted git data ------------------------------------------------
@@ -560,6 +627,42 @@ print_item() {
   i=$(ls -di "$1" 2>/dev/null) || i='?'
   i=${i#"${i%%[! ]*}"}
   printf '%s %q\n' "${i%% *}" "$1"
+}
+
+# The same with the content of a file.
+print_content() {
+  local hash=''
+  # Tools note branch tracking in the settings all the time, and it runs nothing.
+  case "$1" in
+    */[Hh][Oo][Oo][Kk][Ss]/*) ;;
+    */[Cc][Oo][Nn][Ff][Ii][Gg]*)
+      hash=$(set -o pipefail; git -C / config -f "$1" --list 2>/dev/null |
+        { grep -avE '^branch\..*\.(merge|vscode-merge-base)=|^branch\..*\.remote=[A-Za-z0-9_-]+$' || true; } |
+        git -C / hash-object --stdin) || hash='' ;;
+  esac
+  [ -n "$hash" ] || hash=$(head -c 1000000 "$1" 2>/dev/null | git -C / hash-object --stdin)
+  printf '%s %q\n' "$hash" "$1"
+}
+
+# On a disk that ignores case, the container may reach protected files under
+# another spelling and change them in place. So look at what is in them.
+print_contents() {  # ROOT
+  local p f
+  while IFS= read -r -d '' p; do
+    case "${p##*/}" in [Hh][Ee][Aa][Dd]) continue ;; esac
+    if [ -f "$p" ] && [ ! -L "$p" ]; then print_content "$p"; fi
+    [ -d "$p" ] && [ ! -L "$p" ] || continue
+    while IFS= read -r -d '' f; do print_content "$p/${f#./}"; done < <(
+      cd -- "$p" 2>/dev/null && find . \( -path ./objects -o -path ./refs -o -path ./logs -o -path ./lfs \) -prune -o \
+        -type f ! -path '*/refs/*' ! -name '*.sample' \( -iname config -o -iname config.worktree \
+          -o -iname commondir -o -iname gitdir \
+          -o -ipath '*/hooks/*' -o -ipath '*/remotes/*' -o -ipath '*/branches/*' \) -print0 2>/dev/null)
+  done < <(scan "$1")
+  for p in ${watch[@]+"${watch[@]}"}; do
+    case "$p" in "$1"/*) ;; *) continue ;; esac
+    [ -f "$p" ] || [ -d "$p" ] || continue
+    while IFS= read -r -d '' f; do print_content "$f"; done < <(find "$p" -type f -print0 2>/dev/null)
+  done
 }
 
 # One line for each thing in a repository that git would take programs from.
@@ -586,6 +689,7 @@ snapshot() {
       [ -f "$p" ] || continue
       printf '%s %q\n' "$(head -c 1000000 "$p" 2>/dev/null | git -C / hash-object --stdin)" "$p"
     done
+    ! ignores_case "$1" || print_contents "$1"
   } | LC_ALL=C sort -u
 }
 
@@ -597,7 +701,7 @@ key() {
 state_file() { printf '%s/%s.before\n' "$STATE_DIR" "$(key "$1")"; }
 
 # What appeared or changed since the saved snapshot.
-changes() { LC_ALL=C comm -13 "$(state_file "$1")" <(snapshot "$1") | cut -d' ' -f2-; }
+changes() { LC_ALL=C comm -13 "$(state_file "$1")" <(snapshot "$1") | cut -d' ' -f2- | LC_ALL=C sort -u; }
 
 report() {
   printf '%s\n' "$1" | sed 's/^/  /' >&2
@@ -629,31 +733,53 @@ overlaps() {
 }
 
 # Each session has a file in active/, named after its process id: this script's
-# name, the repositories, and a line with its kind and options.
+# name, the repositories, when it started, and a line with its kind and options.
 options() { printf 'open=%s web=%s commits=%s ports=%s\n' "$open" "$web" "$commits" "${pubs[*]-}"; }
 
-# Sets claim_name, claim_roots, claim_kind and claim_options. Fails if the file
-# is gone.
+# Sets claim_name, claim_roots, claim_start, claim_kind and claim_options. Fails
+# if the file is gone.
 read_claim() {
   local line
-  claim_name='' claim_roots=() claim_kind='' claim_options=''
+  claim_name='' claim_roots=() claim_start='' claim_kind='' claim_options=''
   {
     IFS= read -r claim_name || true
     while IFS= read -r line; do
       case "$line" in
         /*) claim_roots+=("$line") ;;
+        start=*) claim_start=${line#start=} ;;
         *) claim_kind=${line%% *} claim_options=${line#* } ;;
       esac
     done
   } 2>/dev/null < "$1"
 }
 
-# Is this process still one of ours? NAME is the name of its script, which can
-# be anything.
-alive() {  # PID NAME
+# When a process started, or nothing if it has ended. Tells it apart from a
+# later one with the same id. What ps shows on Linux can shift by a second.
+start_id() {  # PID
+  local stat
+  if [ -r /proc/self/stat ]; then
+    { IFS= read -r stat < "/proc/$1/stat"; } 2>/dev/null || return 0
+    # shellcheck disable=SC2086
+    set -- ${stat##*) }
+    [ "$1" = Z ] || printf '%s\n' "${20}"
+  else
+    LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null || true
+  fi
+}
+
+# Is this process still the one that started then? Older versions did not note
+# START. For those, look for the name of the script, which can be anything.
+alive() {  # PID START NAME
+  local now
+  now=$(start_id "$1")
+  [ -n "$now" ] || return 1
+  if [ -n "$2" ]; then
+    [ "$now" = "$2" ]
+    return
+  fi
   case "$(ps -ww -o command= -p "$1" 2>/dev/null || true)" in
     '') return 1 ;;
-    *claude-box*|*"$2"*) return 0 ;;
+    *claude-box*|*"$3"*) return 0 ;;
   esac
   return 1
 }
@@ -682,12 +808,12 @@ claim_repos() {
     mkdir -p "$IDE_DIR/$$"      # before the claim, which invites others to join
   fi
   claimed=true
-  printf '%s\n' "${0##*/}" "${roots[@]}" "$kind $(options)" > "$STATE_DIR/active/$$"
+  printf '%s\n' "${0##*/}" "${roots[@]}" "start=$my_start" "$kind $(options)" > "$STATE_DIR/active/$$"
   for f in "$STATE_DIR"/active/*; do
     pid=${f##*/}
     [ "$pid" != $$ ] && [ -f "$f" ] || continue
     read_claim "$f" || continue
-    if alive "$pid" "$claim_name"; then
+    if alive "$pid" "$claim_start" "$claim_name"; then
       for other in ${claim_roots[@]+"${claim_roots[@]}"}; do
         for r in "${roots[@]}"; do
           ! overlaps "$r" "$other" ||
@@ -701,6 +827,26 @@ claim_repos() {
       rm -f -- "${STATE_DIR:?}/active/${pid:?}"
     fi
   done
+}
+
+# Nothing can catch SIGKILL, and it would leave the container running, with your
+# repository and network access. So watch this process from another one.
+guard() {
+  (
+    set -m
+    (
+      trap '' HUP INT
+      while [ "$(start_id $$)" = "$my_start" ]; do sleep 5; done
+      # The claim is still there only if this process could not clean up. Try more
+      # than once: the container may have been about to start.
+      for _ in 1 2 3; do
+        read_claim "$STATE_DIR/active/$$" && [ "$claim_start" = "$my_start" ] || exit 0
+        @RM@ "claude-box-$$" "claude-box-gw-$$" || true
+        @ENGINE@ network rm "claude-box-$$" || true
+        sleep 5
+      done
+    ) </dev/null >/dev/null 2>&1 &
+  )
 }
 
 # --- --ide: one container for several starts ---------------------------------
@@ -746,7 +892,7 @@ find_session() {
   session=
   for f in "$STATE_DIR"/active/*; do
     pid=${f##*/}
-    [ -f "$f" ] && read_claim "$f" && alive "$pid" "$claim_name" || continue
+    [ -f "$f" ] && read_claim "$f" && alive "$pid" "$claim_start" "$claim_name" || continue
     hit=
     for other in ${claim_roots[@]+"${claim_roots[@]}"}; do
       for r in "${roots[@]}"; do ! overlaps "$r" "$other" || hit=$other; done
@@ -765,16 +911,16 @@ find_session() {
 # anyway, claim_repos stops one or both keepers, and we try again.
 ide_lock() {
   local holder
-  if ln -sn "$$" "$lock" 2>/dev/null; then locked=true; return 0; fi
+  if ln -sn "$$:$my_start" "$lock" 2>/dev/null; then locked=true; return 0; fi
   holder=$(readlink "$lock" 2>/dev/null || true)
-  if [ -n "$holder" ] && ! alive "$holder" "${0##*/}"; then rm -f -- "${lock:?}"; fi
+  if [ -n "$holder" ] && ! alive "${holder%%:*}" "${holder#*:}" ''; then rm -f -- "${lock:?}"; fi
   return 1
 }
 ide_unlock() { ! $locked || rm -f -- "${lock:?}"; locked=false; }
 
 # Run "${cmd[@]}" in the shared container. Does not return.
 ide_enter() {
-  local keeper_pid='' v args=() flags=(-i)
+  local keeper_pid='' keeper_start='' v args=() flags=(-i)
   mkdir -p "$IDE_DIR"
   session='' locked=false log='' lock="$IDE_DIR/$(key "$workdir").lock"
   trap 'ide_unlock; [ -z "$log" ] || rm -f -- "${log:?}"' EXIT
@@ -794,11 +940,11 @@ ide_enter() {
       # The file cannot be made when the keeper has just decided to stop. Then
       # wait for it to be gone. An ordinary session has no keeper.
       if [ "$claim_kind" = single ] ||
-         { printf '%s\n' "${0##*/}" > "$IDE_DIR/$session/$$"; } 2>/dev/null; then
+         { printf '%s\n' "$my_start" > "$IDE_DIR/$session/$$"; } 2>/dev/null; then
         if box_running "claude-box-$session"; then break; fi
       fi
     elif [ -n "$keeper_pid" ]; then
-      if ! alive "$keeper_pid" "${0##*/}"; then
+      if ! alive "$keeper_pid" "$keeper_start" "${0##*/}"; then
         grep 'already open in another session' "$log" >/dev/null || { cat "$log" >&2; exit 1; }
         ide_unlock
         keeper_pid=
@@ -812,6 +958,7 @@ ide_enter() {
         "$BASH" "$0" --ide-keeper ${args[@]+"${args[@]}"} "${roots[@]}" </dev/null >/dev/null 2>"$log" &
         echo $!
       )
+      keeper_start=$(start_id "$keeper_pid")
     fi
     [ "$SECONDS" -lt 300 ] || die "the session did not start within 5 minutes. Run claude-box in a terminal to see why."
     sleep 0.2
@@ -831,12 +978,12 @@ ide_enter() {
 
 # Is anyone in the shared container? Also ends what a killed start left running.
 ide_in_use() {  # DIR
-  local f name used=1
+  local f start used=1
   for f in "$1"/*; do
     [ -f "$f" ] || continue
-    name=
-    IFS= read -r name < "$f" || true
-    if alive "${f##*/}" "${name:-claude-box}"; then
+    start=
+    IFS= read -r start < "$f" || true
+    if alive "${f##*/}" "$start" "${0##*/}"; then
       used=0
     else
       rm -f -- "${f:?}"
@@ -908,7 +1055,7 @@ if ! $open; then
 fi
 
 home=$(real_home)
-roots=() mpaths=() mmodes=() placeholders=() watch=() add_dirs=() workdir=
+roots=() mpaths=() mmodes=() placeholders=() made=() watch=() config_locs=() add_dirs=() workdir=
 for r in "${repos[@]}"; do
   root=$(safe_git -C "$r" rev-parse --show-toplevel 2>/dev/null) || die "not a git repository: $r"
   [ -n "$root" ] || die "not a git working tree: $r"
@@ -950,19 +1097,29 @@ else
   cmd=(claude ${claude_args[@]+"${claude_args[@]}"} ${add_dirs[@]+"${add_dirs[@]}"})
 fi
 
+my_start=$(start_id $$)
 ! $ide || ide_enter
 
-box=claude-box-$$ net_name=claude-box-$$ gw='' watcher='' claimed=false started=false
+box=claude-box-$$ net_name=claude-box-$$ gw='' watcher='' probe='' claimed=false started=false
 cleanup() {
   trap '' HUP INT TERM
-  local g
+  local g i
   [ -z "$watcher" ] || kill "$watcher" 2>/dev/null || true
   ! $started || @RM@ "$box" >/dev/null 2>&1 || true
   if [ -n "$gw" ]; then
     @RM@ "$gw" >/dev/null 2>&1 || true
     @ENGINE@ network rm "$net_name" >/dev/null 2>&1 || true
   fi
-  for g in ${placeholders[@]+"${placeholders[@]}"}; do rm -f "$g/commondir"; done
+  for g in ${placeholders[@]+"${placeholders[@]}"}; do rm -f -- "${g:?}/commondir"; done
+  remove_probe
+  for ((i = ${#made[@]} - 1; i >= 0; i--)); do
+    if [ -L "${made[i]}" ]; then continue; fi
+    if [ -d "${made[i]}" ]; then
+      rmdir -- "${made[i]}" 2>/dev/null || true
+    elif [ -f "${made[i]}" ] && [ ! -s "${made[i]}" ]; then
+      rm -f -- "${made[i]:?}"
+    fi
+  done
   ! $keeper || remove_ide_dir $$
   ! $claimed || rm -f -- "${STATE_DIR:?}/active/$$"
 }
@@ -977,6 +1134,7 @@ ensure_running
 for root in "${roots[@]}"; do check_shared "$root"; done
 #@end
 claim_repos
+guard
 
 for root in "${roots[@]}"; do
   c="$root/.git/commondir"
@@ -987,8 +1145,11 @@ for root in "${roots[@]}"; do
   fi
   add_mount "$root" rw
 done
-for root in "${roots[@]}"; do protect_tree "$root"; done
+for root in "${roots[@]}"; do find_config_paths "$root"; done
+# First, so that it can explain what may stop the next steps.
 for root in "${roots[@]}"; do check_unfinished "$root"; done
+for root in "${roots[@]}"; do protect_tree "$root"; done
+protect_config_paths
 for root in "${roots[@]}"; do snapshot "$root" > "$(state_file "$root")"; done
 
 mounts=()
@@ -1001,6 +1162,9 @@ for ((i = 0; i < ${#mpaths[@]}; i++)); do
 done
 
 @IMAGE_EXISTS@ "$IMAGE" || build >&2
+if $commits; then
+  for root in "${roots[@]}"; do check_case "$root"; done
+fi
 
 # Login, settings and history are kept per repository, so that one session
 # cannot plant hooks or instructions for another repository.

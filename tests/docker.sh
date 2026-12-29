@@ -122,9 +122,26 @@ blocked 'replaces the hooks folder' mv .git/hooks .git/old
 blocked 'replaces the settings file' mv .git/config .git/old
 blocked 'points git at other settings' sh -c 'echo /tmp > .git/commondir'
 blocked 'deletes the pointer' rm -f .git/commondir
+blocked 'adds a legacy remote' sh -c 'echo "URL: https://example.com/x" > .git/remotes/origin'
 INSIDE
 check 'the commit is there on the host' test "$(git -C "$repo" log -1 --format=%s)" = inside
 check 'the placeholder is removed' test ! -e "$repo/.git/commondir"
+
+git -C "$repo" config include.path ../conf/inc
+attack 'missing settings file' <<'INSIDE'
+blocked 'creates it' sh -c 'echo x > conf/inc'
+blocked 'replaces its folder' mv conf gone
+INSIDE
+git -C "$repo" config --unset include.path
+check 'its placeholder is removed' test ! -e "$repo/conf"
+
+echo 'killed session'
+(cd "$repo" && HOME="$H" exec "$T/bin/claude-box" --shell) < <(echo 'touch kill-started; sleep 300'; sleep 30) >/dev/null 2>&1 &
+start=$!
+for _ in $(seq 60); do [ ! -e "$repo/kill-started" ] || break; sleep 0.5; done
+kill -9 "$start"
+for _ in $(seq 30); do [ -n "$(docker ps -aq --filter "volume=$volume")" ] || break; sleep 1; done
+check 'its container is removed' test -z "$(docker ps -aq --filter "volume=$volume")"
 
 attack '--ide' --ide <<'INSIDE'
 works 'writes in the repository' touch from-ide

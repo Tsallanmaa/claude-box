@@ -106,11 +106,12 @@ This applies to the panel in every VS Code window, so it only works in folders t
 - A panel can also join an ordinary `claude-box` session with the same repositories and options. It ends when that session ends.
 - To give the panel other options, such as `--web`, edit the installed wrapper. `--allow-commits` is refused, because VS Code runs git by itself.
 - Warnings about new Git data cannot be shown when the last panel closes. The next start is refused instead: look at the paths it names, then delete them or accept them by running `claude-box` in a terminal.
+- Good to have: `"git.autoRepositoryDetection": false`. By default, VS Code looks for repositories in subfolders and runs git in them. If Claude creates one there during a session, its settings could run programs on your computer. With `false`, VS Code only opens the repository of the folder itself.
 - Only the panel is sandboxed. VS Code, its tasks and its other extensions run on your computer and read files that Claude can change, such as `.vscode/`. Keep the folder in Restricted Mode, or review those files first.
 
 ## Security architecture
 
-Each session has its own Claude container, gateway container and internal network. They are removed when the session ends. With `--ide`, several starts share one session.
+Each session has its own Claude container, gateway container and internal network. They are removed when the session ends, within seconds even if claude-box is killed. With `--ide`, several starts share one session.
 
 ```mermaid
 flowchart LR
@@ -140,7 +141,7 @@ flowchart LR
 
 - **Container:** no Linux capabilities, no privilege escalation, limited number of processes.
 - **Files:** only the named repositories are mounted. Your home directory, its hidden folders and `~/Library` are refused.
-- **Git:** hooks and settings are always read-only, because they can run programs on your computer. `--allow-commits` makes the rest of `.git` writable, except submodule and worktree data.
+- **Git:** hooks and settings are always read-only, because they can run programs on your computer. `--allow-commits` makes the rest of `.git` writable, except submodule and worktree data. If your Git settings name a file or hooks folder that does not exist, an empty one is there during the session.
 - **Network:** the gateway is the only way out. Published ports listen on `127.0.0.1` only.
 - **After the session:** claude-box lists new or replaced Git data that could run programs on your computer, and asks about it before the next start.
 
@@ -166,6 +167,7 @@ On Linux, prefer [rootless Docker](https://docs.docker.com/engine/security/rootl
 
 ### Not protected
 
+- **Disks that ignore case (the default on a Mac):** a read-only mount covers `.git/config`, but the container may be able to change the same file as `.git/CONFIG`. `--allow-commits` tests this at the start and refuses if it works. In every mode, claude-box compares the contents of protected Git files after the session, but by then git on your computer may have used them. A case-sensitive APFS volume avoids the problem.
 - **Project files:** Claude can change build scripts, `package.json`, editor settings, and `.claude/`, `CLAUDE.md` and `.mcp.json`, which also affect Claude Code outside the container. Review changes before you run them or open the project in an editor or Claude Code.
 - **Later sessions:** something planted in one session, such as a hook in Claude's settings, can run in the next one on the same repository, also with `--web` or `--open-network`. After a suspicious session, check `.claude/` in the repository and [delete its volume](#delete-a-repositorys-volume).
 - **Secrets in the repository:** Claude can read files such as `.env`.
