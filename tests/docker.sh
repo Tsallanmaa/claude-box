@@ -11,7 +11,8 @@ if docker image inspect "$image" >/dev/null 2>&1 && [ -z "${CI:-}" ]; then
   exit 1
 fi
 
-T=$(cd -- "$(mktemp -d)" && pwd -P) || exit 1
+# Separately: if mktemp fails, cd "" stays here, and the cleanup would delete this repository.
+T=$(mktemp -d) && T=$(cd -- "$T" && pwd -P) || exit 1
 H="$T/home" repo="$T/home/code/r" server=''
 volume="claude-box-$(id -u)-r-$(printf '%s' "$repo" | cksum | cut -d' ' -f1)"
 finish() {

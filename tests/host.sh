@@ -8,7 +8,8 @@ set -uo pipefail
 cd -- "$(dirname -- "$0")/.." || exit 1
 [ $# -gt 0 ] || set -- ./claude-box ./claude-box-docker ./claude-box-colima
 
-T=$(cd -- "$(mktemp -d)" && pwd -P) || exit 1
+# Separately: if mktemp fails, cd "" stays here, and the cleanup would delete this repository.
+T=$(mktemp -d) && T=$(cd -- "$T" && pwd -P) || exit 1
 trap 'rm -rf "${T:?}"' EXIT
 export LOG="$T/log" OUT="$T/out"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
