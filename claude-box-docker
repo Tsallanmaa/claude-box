@@ -12,6 +12,7 @@ IMAGE=localhost/claude-box:$(id -u)          # it is built for one user, and a D
 GW_IMAGE=localhost/claude-box-gateway:3   # bump the tag when the gateway files below change
 CONF_DIR="$HOME/.config/claude-box"
 STATE_DIR="$CONF_DIR/state"
+IDE_DIR="$STATE_DIR/ide"
 CONTAINERFILE="$CONF_DIR/Containerfile"
 ALLOW_FILE="$CONF_DIR/allowed-domains"
 TEMPLATE=2                                # version of the Containerfile template
@@ -41,6 +42,10 @@ Options:
                    computer are reachable as host.docker.internal (on Linux, only
                    those that listen on more than 127.0.0.1)
   --shell          open bash in the container instead of Claude
+  --ide            share one container between several starts, for editors that
+                   start Claude by themselves (see "VS Code" in the readme).
+                   Joins the session that is open with the same repositories and
+                   options, or starts one that ends after the last has left
   -h, --help       show this help
 
 Files in ~/.config/claude-box:
@@ -597,31 +602,242 @@ overlaps() {
   return 1
 }
 
+# Each session has a file in active/, named after its process id: this script's
+# name, the repositories, and a line with its kind and options.
+options() { printf 'open=%s web=%s commits=%s ports=%s\n' "$open" "$web" "$commits" "${pubs[*]-}"; }
+
+# Sets claim_name, claim_roots, claim_kind and claim_options. Fails if the file
+# is gone.
+read_claim() {
+  local line
+  claim_name='' claim_roots=() claim_kind='' claim_options=''
+  {
+    IFS= read -r claim_name || true
+    while IFS= read -r line; do
+      case "$line" in
+        /*) claim_roots+=("$line") ;;
+        *) claim_kind=${line%% *} claim_options=${line#* } ;;
+      esac
+    done
+  } 2>/dev/null < "$1"
+}
+
+# Is this process still one of ours? NAME is the name of its script, which can
+# be anything.
+alive() {  # PID NAME
+  case "$(ps -ww -o command= -p "$1" 2>/dev/null || true)" in
+    '') return 1 ;;
+    *claude-box*|*"$2"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Remove the folder of a keeper (see below). It holds only files that are named
+# after process ids; anything else stays.
+remove_ide_dir() {  # PID
+  local d f
+  case "$1" in ''|*[!0-9]*) return 0 ;; esac
+  for d in "${IDE_DIR:?}/$1" "${IDE_DIR:?}/$1.closed"; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    for f in "$d"/*; do
+      case "${f##*/}" in *[!0-9]*) ;; *) rm -f -- "${f:?}" ;; esac
+    done
+    rmdir -- "$d" 2>/dev/null || true
+  done
+}
+
 # A running container could swap folders while another start is deciding what to
 # mount, so sessions must not overlap. Also clears up after killed sessions.
 claim_repos() {
-  local f pid r other name
+  local f pid r other kind=single
   mkdir -p "$STATE_DIR/active"
-  # The first line is this script's name, which can be anything.
-  printf '%s\n' "${0##*/}" "${roots[@]}" > "$STATE_DIR/active/$$"
+  if $keeper; then
+    kind=shared
+    mkdir -p "$IDE_DIR/$$"      # before the claim, which invites others to join
+  fi
   claimed=true
+  printf '%s\n' "${0##*/}" "${roots[@]}" "$kind $(options)" > "$STATE_DIR/active/$$"
   for f in "$STATE_DIR"/active/*; do
     pid=${f##*/}
     [ "$pid" != $$ ] && [ -f "$f" ] || continue
+    read_claim "$f" || continue
+    if alive "$pid" "$claim_name"; then
+      for other in ${claim_roots[@]+"${claim_roots[@]}"}; do
+        for r in "${roots[@]}"; do
+          ! overlaps "$r" "$other" ||
+            die "$other is already open in another session. To join it, use the same options and --ide (add --shell for bash)."
+        done
+      done
+    else
+      docker rm -f "claude-box-$pid" "claude-box-gw-$pid" >/dev/null 2>&1 || true
+      docker network rm "claude-box-$pid" >/dev/null 2>&1 || true
+      remove_ide_dir "$pid"
+      rm -f -- "${STATE_DIR:?}/active/${pid:?}"
+    fi
+  done
+}
+
+# --- --ide: one container for several starts ---------------------------------
+#
+# An editor starts Claude several times, also at the same moment, and may kill it
+# at any time. So the container belongs to a separate process, the keeper: this
+# script again, in the background. The starts themselves only run 'exec' in the
+# container. Each leaves a file in ide/KEEPER_PID, and the keeper ends the
+# session when nobody has been there for a while.
+
+# What the VS Code extension tells Claude in the environment. Nothing else of
+# the environment goes in.
+IDE_ENV=(
+  CLAUDE_AGENT_SDK_VERSION
+  CLAUDE_CODE_CONFIG_PROBE
+  CLAUDE_CODE_DESKTOP_RESULT_FIRST
+  CLAUDE_CODE_EMIT_STARTUP_TIMING
+  CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS
+  CLAUDE_CODE_EMIT_USER_PROMPT_SUBMIT_HOOK_EVENTS
+  CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING
+  CLAUDE_CODE_ENABLE_TASKS
+  CLAUDE_CODE_ENTRYPOINT
+  CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_CHROME
+  CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_DIFF
+  CLAUDE_CODE_HOST_READS_NO_BASH_EDIT_DIFF
+  CLAUDE_CODE_HOST_SHOWS_CONNECTION_NOTICE
+  CLAUDE_CODE_QUESTION_PREVIEW_FORMAT
+  CLAUDE_CODE_SDK_READS_SESSION_STATE
+  CLAUDE_CODE_SDK_READS_STARTUP_MARKS
+  CLAUDE_CODE_STARTUP_FAILURE_RESULTS
+  MCP_CONNECTION_NONBLOCKING
+)
+
+box_running() {
+  [ "$(docker container inspect --format '{{.State.Running}}' "$1" 2>/dev/null || true)" = true ]
+}
+
+# Sets 'session' to the process id of the session that has these repositories
+# open, or to nothing. One with other repositories or options does not do: Claude
+# would get another kind of access than this start asked for.
+find_session() {
+  local f pid r other hit
+  session=
+  for f in "$STATE_DIR"/active/*; do
+    pid=${f##*/}
+    [ -f "$f" ] && read_claim "$f" && alive "$pid" "$claim_name" || continue
+    hit=
+    for other in ${claim_roots[@]+"${claim_roots[@]}"}; do
+      for r in "${roots[@]}"; do ! overlaps "$r" "$other" || hit=$other; done
+    done
+    [ -n "$hit" ] || continue
+    [ "$(printf '%s\n' "${claim_roots[@]}")" = "$(printf '%s\n' "${roots[@]}")" ] ||
+      die "$hit is already open in a session with other repositories. Close that session first."
+    [ "$claim_options" = "$(options)" ] ||
+      die "$hit is already open in a session with other options ($claim_options). Close that session first."
+    session=$pid
+    return 0
+  done
+}
+
+# Only keeps several starts from creating a keeper each. If two get through
+# anyway, claim_repos stops one or both keepers, and we try again.
+ide_lock() {
+  local holder
+  if ln -sn "$$" "$lock" 2>/dev/null; then locked=true; return 0; fi
+  holder=$(readlink "$lock" 2>/dev/null || true)
+  if [ -n "$holder" ] && ! alive "$holder" "${0##*/}"; then rm -f -- "${lock:?}"; fi
+  return 1
+}
+ide_unlock() { ! $locked || rm -f -- "${lock:?}"; locked=false; }
+
+# Run "${cmd[@]}" in the shared container. Does not return.
+ide_enter() {
+  local keeper_pid='' v args=() flags=(-i)
+  mkdir -p "$IDE_DIR"
+  session='' locked=false log='' lock="$IDE_DIR/$(key "$workdir").lock"
+  trap 'ide_unlock; [ -z "$log" ] || rm -f -- "${log:?}"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  ! $open || args+=(--open-network)
+  ! $web || args+=(--web)
+  for v in ${pubs[@]+"${pubs[@]}"}; do args+=(-p "$v"); done
+
+  SECONDS=0
+  while :; do
+    find_session
+    if [ -n "$session" ]; then
+      ide_unlock
+      # The file cannot be made when the keeper has just decided to stop. Then
+      # wait for it to be gone. An ordinary session has no keeper.
+      if [ "$claim_kind" = single ] ||
+         { printf '%s\n' "${0##*/}" > "$IDE_DIR/$session/$$"; } 2>/dev/null; then
+        if box_running "claude-box-$session"; then break; fi
+      fi
+    elif [ -n "$keeper_pid" ]; then
+      if ! alive "$keeper_pid" "${0##*/}"; then
+        grep 'already open in another session' "$log" >/dev/null || { cat "$log" >&2; exit 1; }
+        ide_unlock
+        keeper_pid=
+      fi
+    elif ide_lock; then
+      # Its own process group, and none of our pipes: the editor waits until
+      # those are closed.
+      log="$IDE_DIR/$$.log"
+      keeper_pid=$(
+        set -m
+        "$BASH" "$0" --ide-keeper ${args[@]+"${args[@]}"} "${roots[@]}" </dev/null >/dev/null 2>"$log" &
+        echo $!
+      )
+    fi
+    [ "$SECONDS" -lt 300 ] || die "the session did not start within 5 minutes. Run claude-box in a terminal to see why."
+    sleep 0.2
+  done
+  if [ -n "$log" ]; then cat "$log" >&2; rm -f -- "${log:?}"; fi
+
+  if [ -t 0 ] && [ -t 1 ]; then flags=(-it); fi
+  for v in "${IDE_ENV[@]}"; do [ -z "${!v-}" ] || flags+=(-e "$v"); done
+  trap - EXIT HUP INT TERM
+  # Killing this 'exec' would not end what it started, so note the process id for
+  # the keeper.
+  # shellcheck disable=SC2016
+  exec docker exec "${flags[@]}" -e "TERM=${TERM:-xterm-256color}" -e "COLORTERM=${COLORTERM:-}" \
+    -w "$workdir" "claude-box-$session" \
+    sh -c 'echo $$ > "/tmp/claude-box-$0.pid"; exec "$@"' "$$" "${cmd[@]}"
+}
+
+# Is anyone in the shared container? Also ends what a killed start left running.
+ide_in_use() {  # DIR
+  local f name used=1
+  for f in "$1"/*; do
+    [ -f "$f" ] || continue
+    name=
     IFS= read -r name < "$f" || true
-    case "$(ps -o command= -p "$pid" 2>/dev/null || true)" in
-      *claude-box*|*"$name"*)
-        while IFS= read -r other; do
-          for r in "${roots[@]}"; do
-            ! overlaps "$r" "$other" ||
-              die "$other is already open in another session. To join it: docker exec -it claude-box-$pid bash"
-          done
-        done < "$f" ;;
-      *)
-        docker rm -f "claude-box-$pid" "claude-box-gw-$pid" >/dev/null 2>&1 || true
-        docker network rm "claude-box-$pid" >/dev/null 2>&1 || true
-        rm -f "$STATE_DIR/active/$pid" ;;
-    esac
+    if alive "${f##*/}" "${name:-claude-box}"; then
+      used=0
+    else
+      rm -f -- "${f:?}"
+      # shellcheck disable=SC2016
+      docker exec "$box" sh -c 'p=$(cat "/tmp/claude-box-$0.pid") && kill -HUP "$p" && kill "$p"' \
+        "${f##*/}" >/dev/null 2>&1 || true
+    fi
+  done
+  return "$used"
+}
+
+# The keeper waits here until nobody has used the container for 5 seconds. That
+# spares an editor's quick series of starts a new container each.
+ide_keep() {
+  local dir="$IDE_DIR/$$" idle=0 tick=0
+  while :; do
+    sleep 1
+    tick=$((tick + 1))
+    if [ $((tick % 5)) -eq 0 ] && ! box_running "$box"; then return 0; fi
+    if ide_in_use "$dir"; then idle=0; continue; fi
+    idle=$((idle + 1))
+    [ "$idle" -ge 5 ] || continue
+    # Nobody can come in once the folder is moved. Someone may have just before.
+    mv -- "$dir" "$dir.closed"
+    ide_in_use "$dir.closed" || return 0
+    mv -- "$dir.closed" "$dir"
+    idle=0
   done
 }
 
@@ -633,11 +849,13 @@ case "${1:-}" in
           update; exit ;;
 esac
 
-repos=() pubs=() claude_args=() shell=false open=false web=false commits=false
+repos=() pubs=() claude_args=() shell=false open=false web=false commits=false ide=false keeper=false
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit ;;
     --shell) shell=true ;;
+    --ide) ide=true ;;
+    --ide-keeper) keeper=true ;;   # internal, see ide_enter
     --open-network) open=true ;;
     --web) web=true ;;
     --allow-commits) commits=true ;;
@@ -654,6 +872,9 @@ while [ $# -gt 0 ]; do
 done
 [ ${#repos[@]} -gt 0 ] || repos=(.)
 if $open && $web; then die "choose either --web or --open-network"; fi
+if $commits && { $ide || $keeper; }; then
+  die "--ide does not go with --allow-commits: git in your editor could run code planted in .git"
+fi
 if ! $open; then
   for port in ${pubs[@]+"${pubs[@]}"}; do
     [ "$port" -ge 1024 ] || die "port $port is below 1024, which the network gateway cannot open. Use a higher port."
@@ -687,6 +908,24 @@ for r in "${repos[@]}"; do
   if [ -z "$workdir" ]; then workdir=$root; else add_dirs+=(--add-dir "$root"); fi
 done
 
+if $ide; then
+  # The extension puts its own claude first, which the container does not have.
+  while [ ${#claude_args[@]} -gt 0 ]; do
+    case "${claude_args[0]}" in /*) [ -f "${claude_args[0]}" ] || break ;; *) break ;; esac
+    claude_args=("${claude_args[@]:1}")
+  done
+fi
+if $keeper; then
+  cmd=(sleep infinity)
+elif $shell; then
+  cmd=(bash)
+else
+  # Claude's arguments go first: --add-dir accepts several values.
+  cmd=(claude ${claude_args[@]+"${claude_args[@]}"} ${add_dirs[@]+"${add_dirs[@]}"})
+fi
+
+! $ide || ide_enter
+
 box=claude-box-$$ net_name=claude-box-$$ gw='' watcher='' claimed=false started=false
 cleanup() {
   trap '' HUP INT TERM
@@ -698,12 +937,14 @@ cleanup() {
     docker network rm "$net_name" >/dev/null 2>&1 || true
   fi
   for g in ${placeholders[@]+"${placeholders[@]}"}; do rm -f "$g/commondir"; done
-  ! $claimed || rm -f "$STATE_DIR/active/$$"
+  ! $keeper || remove_ide_dir $$
+  ! $claimed || rm -f -- "${STATE_DIR:?}/active/$$"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+! $keeper || trap '' HUP      # it outlives the terminal it was started from
 
 ensure_running
 claim_repos
@@ -824,14 +1065,8 @@ else
   fi
 fi
 
-if $shell; then
-  cmd=(bash)
-else
-  # Claude's arguments go first: --add-dir accepts several values.
-  cmd=(claude ${claude_args[@]+"${claude_args[@]}"} ${add_dirs[@]+"${add_dirs[@]}"})
-fi
-
 tty=(-i); if [ -t 0 ] && [ -t 1 ]; then tty=(-it); fi
+! $keeper || tty=(-d)
 
 status=0 started=true
 docker run --rm --init --pull=never "${tty[@]}" --name "$box" \
@@ -842,6 +1077,7 @@ docker run --rm --init --pull=never "${tty[@]}" --name "$box" \
 if [ "$status" -eq 125 ]; then
   echo "claude-box: Docker could not start the container (see its message above). With Docker Desktop, the repository must be in a folder listed under Settings > Resources > File sharing." >&2
 fi
+if $keeper && [ "$status" -eq 0 ]; then ide_keep; fi
 docker rm -f "$box" >/dev/null 2>&1 || true   # in case only the connection to it ended
 
 # Read-only mounts stop the direct routes. This catches what they cannot: new

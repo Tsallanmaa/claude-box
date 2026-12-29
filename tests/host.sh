@@ -15,7 +15,8 @@ export LOG="$T/log" OUT="$T/out"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 
-mkdir "$T/bin"
+export BOXES="$T/boxes"      # a file for each running container
+mkdir "$T/bin" "$BOXES"
 cat > "$T/bin/docker" <<'STUB'
 #!/bin/bash
 # docker, podman and colima in one. $SESSION is what runs "in the container".
@@ -34,14 +35,29 @@ case "${0##*/} ${1:-}" in
     [ -n "$file" ] || file="$context/Dockerfile"
     if [ "$file" = - ]; then cat >/dev/null; elif [ ! -f "$file" ]; then echo "no $file" >&2; exit 1; fi ;;
   *' inspect') echo 10.0.0.2 ;;
+  *' container') [ ! -e "$BOXES/${!#}" ] || echo true ;;
+  *' rm') for a in "$@"; do case "$a" in claude-box-*) rm -f -- "${BOXES:?}/${a:?}" ;; esac; done ;;
+  *' exec')
+    while [ $# -gt 0 ] && [ "$1" != -w ]; do shift; done
+    [ $# -gt 0 ] || exit 0      # not a start of Claude
+    [ -e "$BOXES/$3" ] || { echo "no container $3" >&2; exit 1; }
+    cd "$2" && exec bash -c "$SESSION" "$3" ;;
   *' --version') echo 'Docker version 29.0.0' ;;
   *' run')
-    [ "$2" != -d ] || exit 0    # Podman's gateway
     for a in "$@"; do
       case "$a" in *:/probe) echo 1000:1000; touch "${a%:/probe}/file"; exit ;; esac
     done
-    while [ $# -gt 0 ] && [ "$1" != -w ]; do shift; done
-    cd "$2" && exec bash -c "$SESSION" ;;
+    detached=false name=
+    while [ $# -gt 0 ] && [ "$1" != -w ]; do
+      case "$1" in -d) detached=true ;; --name) name=$2 ;; esac
+      shift
+    done
+    touch "$BOXES/$name"
+    ! $detached || exit 0       # Podman's gateway, or the container of --ide
+    cd "$2" && bash -c "$SESSION"
+    status=$?
+    rm -f -- "${BOXES:?}/${name:?}"
+    exit "$status" ;;
 esac
 STUB
 chmod +x "$T/bin/docker"
@@ -203,12 +219,123 @@ test_script() {
   done
 }
 
+# Wait up to 15 seconds.
+until_true() {  # COMMAND...
+  local i=0
+  until "$@"; do i=$((i + 1)); [ "$i" -lt 150 ] || return 1; sleep 0.1; done
+}
+exists() { [ -e "$1" ]; }
+boxes() { find "$BOXES" -name 'claude-box-[0-9]*' | wc -l | tr -d ' '; }
+all_ended() {
+  local state="$H/.config/claude-box/state"
+  [ -z "$(ls "$state/active")" ] && [ -z "$(ls "$state/ide")" ] && [ "$(boxes)" -eq 0 ]
+}
+expect() {  # WHAT COMMAND...
+  local what=$1
+  shift
+  if "$@"; then ok "$what"; else bad "$what (status $rc)"; fi
+}
+refused() { [ "$rc" -eq 1 ] && grep -F -- "$1" "$OUT" >/dev/null; }
+logged() { grep -E -- "$1" "$LOG" >/dev/null; }
+
+# Start a session in the background. Sets pid.
+background() {  # SESSION [ARGS...]
+  local commands=$1
+  shift
+  (
+    cd "$repo" || exit 1
+    HOME="$H" PATH="$T/bin:$PATH" SESSION="$commands" exec "$script" "$@"
+  ) >> "$OUT" 2>&1 </dev/null &
+  pid=$!
+}
+
+test_ide() {
+  local i pids started old output
+  new_repo
+  touch "$H/claude"
+  CLAUDE_CODE_ENTRYPOINT=x CLAUDE_CODE_OAUTH_TOKEN=y session 'exit 7' --ide -- "$H/claude" auth status
+  expect '--ide passes on the exit status' [ "$rc" -eq 7 ]
+  expect "--ide leaves out the extension's own claude" logged ' claude auth status$'
+  expect "--ide passes on the extension's variables" logged ' exec .*-e CLAUDE_CODE_ENTRYPOINT '
+  expect '--ide passes on no other variables' [ "$(grep -c OAUTH "$LOG")" -eq 0 ]
+  expect 'the container of --ide ends after its last user' until_true all_ended
+
+  new_repo
+  started=$(date +%s)
+  # This ends when nothing holds the pipe any more.
+  output=$(cd "$repo" && HOME="$H" PATH="$T/bin:$PATH" SESSION='echo hello' "$script" --ide 2>&1 </dev/null)
+  expect 'the output of --ide arrives' [ "$output" = hello ]
+  expect 'the keeper does not hold on to the pipes' [ $(($(date +%s) - started)) -lt 5 ]
+  until_true all_ended
+
+  new_repo
+  : > "$OUT"
+  pids=()
+  for i in 1 2 3 4 5 6; do background 'echo "$0" >> boxes; sleep 1' --ide; pids+=("$pid"); done
+  rc=0
+  for i in "${pids[@]}"; do wait "$i" || rc=$?; done
+  expect 'six starts of --ide at the same moment all work' [ "$rc" -eq 0 ]
+  expect 'they share one container' [ "$(sort "$repo/boxes" | uniq -c | awk '{ print NR, $1 }')" = '1 6' ]
+  # Not with sleep at the end: bash would become sleep, and look like someone else.
+  background 'touch started; sleep 9; true' --ide
+  until_true exists "$repo/started"
+  sleep 7
+  expect 'the container stays while it is used' [ "$(boxes)" -eq 1 ]
+  session true --ide --web
+  expect '--ide does not join a session with other options' refused 'other options'
+  git init -q "$H/code/other"
+  session true --ide "$repo" "$H/code/other"
+  expect '--ide does not join a session with other repositories' refused 'other repositories'
+  wait "$pid"
+  until_true all_ended
+
+  new_repo
+  background 'touch started; until [ -e stop ]; do sleep 0.1; done' --ide
+  until_true exists "$repo/started"
+  kill -9 "$pid"
+  wait "$pid" 2>/dev/null
+  expect 'the container of --ide ends after its last user is killed' until_true all_ended
+  expect 'what a killed start left running is ended' logged "exec claude-box-[0-9]+ sh -c .* $pid\$"
+
+  new_repo
+  background 'touch started; until [ -e stop ]; do sleep 0.1; done' --ide
+  until_true exists "$repo/started"
+  old=$(ls "$H/.config/claude-box/state/active")
+  kill -9 "$old"
+  touch "$repo/stop"
+  wait "$pid"
+  session true --ide
+  expect '--ide recovers from a killed keeper' [ "$rc" -eq 0 ]
+  expect 'and removes its container' [ ! -e "$BOXES/claude-box-$old" ]
+  expect 'and leaves nothing behind' until_true all_ended
+
+  new_repo
+  background 'touch started; until [ -e stop ]; do sleep 0.1; done'
+  until_true exists "$repo/started"
+  session 'echo "in $0"' --ide
+  expect '--ide joins an ordinary session' grep -q "in claude-box-$pid" "$OUT"
+  touch "$repo/stop"
+  wait "$pid"
+
+  new_repo
+  session 'git init -q --bare evil' --ide
+  until_true all_ended
+  session true --ide
+  expect '--ide does not start after git data was planted' refused "$repo/evil"
+
+  new_repo
+  session true --ide --allow-commits
+  expect '--ide refuses --allow-commits' refused 'does not go with'
+}
+
 mkdir "$T/run"
 for source in "$@"; do
   echo "$source"
   script="$T/run/claude-box"
   cp "$source" "$script" || exit 1
   test_script
+  script="$T/run/claude-box"
+  test_ide
 done
 [ "$failed" -eq 0 ] && echo 'All passed.'
 exit "$failed"

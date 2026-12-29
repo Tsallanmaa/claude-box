@@ -126,6 +126,25 @@ INSIDE
 check 'the commit is there on the host' test "$(git -C "$repo" log -1 --format=%s)" = inside
 check 'the placeholder is removed' test ! -e "$repo/.git/commondir"
 
+attack '--ide' --ide <<'INSIDE'
+works 'writes in the repository' touch from-ide
+blocked 'writes git settings' sh -c 'echo x >> .git/config'
+works 'has no capabilities' grep -E '^CapEff:[[:space:]]*0+$' /proc/self/status
+works 'cannot gain privileges' grep -E '^NoNewPrivs:[[:space:]]*1$' /proc/self/status
+works 'an allowed domain works' gateway_says 200 api.anthropic.com
+works 'the gateway refuses other domains' gateway_says 403 example.com
+blocked 'connects without the gateway' direct https://1.1.1.1
+INSIDE
+# Killing the start does not end what it runs. The keeper has to do that.
+(cd "$repo" && HOME="$H" exec "$T/bin/claude-box" --ide --shell) < <(echo 'touch ide-started; sleep 300'; sleep 30) >/dev/null 2>&1 &
+start=$!
+for _ in $(seq 60); do [ ! -e "$repo/ide-started" ] || break; sleep 0.5; done
+check 'a second start joins the container' box --ide --shell </dev/null
+kill -9 "$start"
+for _ in $(seq 30); do [ -n "$(ls "$H/.config/claude-box/state/active")" ] || break; sleep 1; done
+check 'the session ends when nobody is left' test -z "$(ls "$H/.config/claude-box/state/active")"
+check 'and removes its containers' test -z "$(docker ps -aq --filter "volume=$volume")"
+
 attack 'planted repository' <<'INSIDE'
 works 'plants a repository with a named pipe' sh -c 'git init -q --bare evil && rm evil/config && mkfifo evil/config'
 INSIDE

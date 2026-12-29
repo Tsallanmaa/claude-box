@@ -68,6 +68,7 @@ Each repository has its own Claude login, settings and history, so you log in on
 | Allow all public HTTPS sites | `claude-box --web` |
 | Pass arguments to Claude Code | `claude-box -- --continue` |
 | Open a shell instead of Claude | `claude-box --shell` |
+| Join a session that is already open | `claude-box --ide` |
 | Update Claude Code | `claude-box update` |
 
 - With several repositories, the login and history of the first one are used.
@@ -82,9 +83,34 @@ Configuration is in `~/.config/claude-box`:
 
 See `claude-box --help` for all options.
 
+### VS Code
+
+The panel of Anthropic's [Claude Code extension](https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code) can run its Claude in claude-box. The extension is required: install it first, for example with `code --install-extension anthropic.claude-code`.
+
+1. Install the wrapper next to `claude-box`:
+
+   ```sh
+   sudo install -m 755 claude-box-ide /usr/local/bin/claude-box-ide
+   ```
+
+2. Run `claude-box` once in the repository to log in.
+3. Add this to your VS Code **user** settings, then run *Developer: Reload Window*:
+
+   ```json
+   "claudeCode.claudeProcessWrapper": "/usr/local/bin/claude-box-ide"
+   ```
+
+This applies to the panel in every VS Code window, so it only works in folders that belong to a Git repository.
+
+- Panels for the same repository share one container, which stops about 5 seconds after the last one closes. `claude-box --ide` in a terminal joins it, and `claude-box --ide --shell` opens a shell in it.
+- A panel can also join an ordinary `claude-box` session with the same repositories and options. It ends when that session ends.
+- To give the panel other options, such as `--web`, edit the installed wrapper. `--allow-commits` is refused, because VS Code runs git by itself.
+- Warnings about new Git data cannot be shown when the last panel closes. The next start is refused instead: look at the paths it names, then delete them or accept them by running `claude-box` in a terminal.
+- Only the panel is sandboxed. VS Code, its tasks and its other extensions run on your computer and read files that Claude can change, such as `.vscode/`. Keep the folder in Restricted Mode, or review those files first.
+
 ## Security architecture
 
-Each session has its own Claude container, gateway container and internal network. They are removed when the session ends.
+Each session has its own Claude container, gateway container and internal network. They are removed when the session ends. With `--ide`, several starts share one session.
 
 ```mermaid
 flowchart LR

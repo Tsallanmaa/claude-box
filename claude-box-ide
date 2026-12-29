@@ -1,0 +1,6 @@
+#!/bin/sh
+# For the VS Code setting claudeCode.claudeProcessWrapper: runs the Claude of the
+# extension's panel in claude-box. Install it next to claude-box. To give the
+# panel other options, such as --web, add them before the --.
+PATH="$PATH:/usr/local/bin:/opt/homebrew/bin"   # an editor may have a short PATH
+exec "$(dirname -- "$0")/claude-box" --ide -- "$@"

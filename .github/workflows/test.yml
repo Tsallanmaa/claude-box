@@ -10,7 +10,7 @@ jobs:
         with:
           persist-credentials: false
       - run: ./build.sh --check
-      - run: shellcheck -S warning build.sh claude-box claude-box-docker claude-box-colima tests/*.sh
+      - run: shellcheck -S warning build.sh claude-box claude-box-docker claude-box-colima claude-box-ide tests/*.sh
   host:
     strategy:
       fail-fast: false
