@@ -14,7 +14,7 @@ Git, a Claude Code login, and one of:
 | Platform | Engine | Script |
 | --- | --- | --- |
 | macOS | [Podman](https://podman.io): `brew install podman` | `claude-box` |
-| macOS | [Colima](https://github.com/abiosoft/colima): `brew install colima docker` | `claude-box-colima` |
+| macOS | [Colima](https://github.com/abiosoft/colima) 0.10.3+: `brew install colima docker` | `claude-box-colima` |
 | Linux, macOS | [Docker](https://docs.docker.com/get-docker/) 20.10+, usable without `sudo` | `claude-box-docker` |
 
 On macOS, prefer Podman or Colima: their VM sees only the folder you choose. It gets 4 CPUs and 8 GB of memory.
@@ -71,7 +71,7 @@ Each repository has its own Claude login, settings and history, so you log in on
 | Update Claude Code | `claude-box update` |
 
 - With several repositories, the login and history of the first one are used.
-- With `-p`, the server in the container must listen on `0.0.0.0`.
+- With `-p`, the server in the container must listen on `0.0.0.0`. On Linux with Docker older than 28, others on your local network may be able to reach the port.
 - With `--allow-commits`, close editors and git-aware shell prompts in that repository during the session.
 - Push from your computer; the container has no Git credentials.
 
@@ -140,10 +140,22 @@ On Linux, prefer [rootless Docker](https://docs.docker.com/engine/security/rootl
 
 ### Not protected
 
-- **Project files:** Claude can change build scripts, `package.json` and editor settings. Review changes before you run them or open the project in an editor.
+- **Project files:** Claude can change build scripts, `package.json`, editor settings, and `.claude/`, `CLAUDE.md` and `.mcp.json`, which also affect Claude Code outside the container. Review changes before you run them or open the project in an editor or Claude Code.
+- **Later sessions:** something planted in one session, such as a hook in Claude's settings, can run in the next one on the same repository, also with `--web` or `--open-network`. After a suspicious session, check `.claude/` in the repository and [delete its volume](#delete-a-repositorys-volume).
 - **Secrets in the repository:** Claude can read files such as `.env`.
 - **Data sent to allowed domains:** this can include your code and the Claude login. `github.com` is allowed by default.
 - **Computers with a public IP address:** `--web` can reach their port 443 even behind a firewall.
+
+### Delete a repository's volume
+
+This deletes the repository's Claude login, settings and history. The volume name contains the name of the repository folder:
+
+```sh
+podman volume ls --filter name=claude-box-
+podman volume rm VOLUME
+```
+
+With Docker, use `docker` instead of `podman`; with Colima, `docker --context colima-claude-box`.
 
 ## Development
 
@@ -152,6 +164,13 @@ On Linux, prefer [rootless Docker](https://docs.docker.com/engine/security/rootl
 ```sh
 ./build.sh          # write the scripts
 ./build.sh --check  # check that they match src/
+```
+
+Run the tests, which GitHub Actions also runs on every push:
+
+```sh
+tests/host.sh       # what claude-box does on your computer; needs no container engine
+tests/docker.sh     # attacks from inside the container; needs Linux with Docker
 ```
 
 `src/main.sh` holds the shared code; the other files hold what is specific to an engine. The markers are explained in `build.sh`.

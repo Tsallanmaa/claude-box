@@ -1,5 +1,6 @@
 setup() {
   need_colima
+  check_colima_version
   [ $# -eq 1 ] || die "usage: claude-box setup DIR"
   local dir home
   dir=$(cd -- "$1" 2>/dev/null && pwd -P) || die "no such directory: $1"
@@ -31,6 +32,17 @@ need_colima() {
   [ "$(id -u)" != 0 ] || die "do not run claude-box as root or with sudo"
   command -v colima >/dev/null || die "colima not found. Install it with: brew install colima"
   command -v docker >/dev/null || die "docker not found. Install the command line tool with: brew install docker"
+}
+
+# Older versions always share their cache folder too, which is in ~/Library.
+check_colima_version() {
+  local version major minor patch
+  version=$(colima version 2>/dev/null | sed -n '1s/^colima version v\{0,1\}\([0-9][0-9.]*\).*/\1/p') || true
+  [ -n "$version" ] || return 0   # a development build
+  IFS=. read -r major minor patch _ <<<"$version"
+  if [ $((major * 1000000 + ${minor:-0} * 1000 + ${patch:-0})) -lt 10003 ]; then
+    die "Colima $version is too old: claude-box needs 0.10.3 or newer. Update it with: brew upgrade colima"
+  fi
 }
 
 vm_exists() { colima list --json 2>/dev/null | grep "\"name\":\"$PROFILE\"" >/dev/null; }

@@ -152,7 +152,7 @@ write_containerfile() {
   cat > "$CONTAINERFILE" <<CONTAINERFILE
 # claude-box-template $TEMPLATE
 # To pin the base image, append its digest: node:24-trixie@sha256:...
-# (docker buildx imagetools inspect docker.io/library/node:24-trixie)
+# (docker pull docker.io/library/node:24-trixie prints it)
 FROM docker.io/library/node:24-trixie
 
 # Add whatever your projects need here.
@@ -487,8 +487,9 @@ protect_tree() {
   while IFS= read -r -d '' p; do
     name=${p##*/}
     case "$name" in [Hh][Ee][Aa][Dd])
-      # A bare repository in the tree: git would use it as it is.
-      if [ -f "$p" ] && [ "${p%/*}" != "$root" ] && is_bare_repo "${p%/*}"; then
+      # A bare repository in the tree: git would use it as it is. HEAD may be a
+      # symbolic link to a branch that does not exist, so don't ask for a file.
+      if [ ! -d "$p" ] && [ "${p%/*}" != "$root" ] && is_bare_repo "${p%/*}"; then
         pin_parents "$root" "${p%/*}"
         add_mount "${p%/*}" ro
       fi
@@ -532,22 +533,27 @@ print_item() {
 
 # One line for each thing in a repository that git would take programs from.
 snapshot() {
-  local LC_ALL=C p d f
+  local LC_ALL=C p f
   {
     while IFS= read -r -d '' p; do
       case "${p##*/}" in
         [Hh][Ee][Aa][Dd])
-          d=${p%/*}
-          is_bare_repo "$d" || continue
-          print_item "$d"
-          while IFS= read -r -d '' f; do
-            printf '%s %q\n' "$(git hash-object --stdin 2>/dev/null < "$f" || echo '?')" "$f"
-          done < <(find "$d/config" "$d/commondir" "$d/hooks" ! -type d -print0 2>/dev/null) ;;
+          # Its files need no look: a bare repository that was there before the
+          # session is read-only. Reading them could also block on a named pipe.
+          ! is_bare_repo "${p%/*}" || print_item "${p%/*}" ;;
         *) print_item "$p" ;;
       esac
     done < <(scan "$1")
     for p in "$1/.git/rebase-merge" "$1/.git/rebase-apply" "$1/.git/sequencer" ${watch[@]+"${watch[@]}"}; do
       case "$p" in "$1"/*) if [ -e "$p" ] || [ -L "$p" ]; then print_item "$p"; fi ;; esac
+    done
+    # Of a paused rebase or cherry-pick, these can name programs that git runs on
+    # --continue. Hash them from outside the repository: git reads .git/HEAD
+    # first, and that could be a named pipe too.
+    for f in rebase-merge/git-rebase-todo rebase-merge/strategy sequencer/opts; do
+      p="$1/.git/$f"
+      [ -f "$p" ] || continue
+      printf '%s %q\n' "$(head -c 1000000 "$p" 2>/dev/null | git -C / hash-object --stdin)" "$p"
     done
   } | LC_ALL=C sort -u
 }
@@ -559,7 +565,7 @@ key() {
 
 state_file() { printf '%s/%s.before\n' "$STATE_DIR" "$(key "$1")"; }
 
-# What appeared or was replaced since the saved snapshot.
+# What appeared or changed since the saved snapshot.
 changes() { LC_ALL=C comm -13 "$(state_file "$1")" <(snapshot "$1") | cut -d' ' -f2-; }
 
 report() {
@@ -575,7 +581,7 @@ check_unfinished() {
   [ -s "$(state_file "$1")" ] || return 0
   found=$(changes "$1")
   [ -n "$found" ] || return 0
-  echo "claude-box: WARNING: since the last session in $1 began, this git data appeared or was replaced:" >&2
+  echo "claude-box: WARNING: since the last session in $1 began, this git data appeared or changed:" >&2
   report "$found"
   [ -t 0 ] || die "not starting. Delete these, or run claude-box in a terminal to accept them."
   printf 'Accept them and start? [y/N] ' >&2
@@ -594,15 +600,17 @@ overlaps() {
 # A running container could swap folders while another start is deciding what to
 # mount, so sessions must not overlap. Also clears up after killed sessions.
 claim_repos() {
-  local f pid r other
+  local f pid r other name
   mkdir -p "$STATE_DIR/active"
-  printf '%s\n' "${roots[@]}" > "$STATE_DIR/active/$$"
+  # The first line is this script's name, which can be anything.
+  printf '%s\n' "${0##*/}" "${roots[@]}" > "$STATE_DIR/active/$$"
   claimed=true
   for f in "$STATE_DIR"/active/*; do
     pid=${f##*/}
     [ "$pid" != $$ ] && [ -f "$f" ] || continue
+    IFS= read -r name < "$f" || true
     case "$(ps -o command= -p "$pid" 2>/dev/null || true)" in
-      *"${0##*/}"*)
+      *claude-box*|*"$name"*)
         while IFS= read -r other; do
           for r in "${roots[@]}"; do
             ! overlaps "$r" "$other" ||
@@ -726,7 +734,7 @@ image_exists "$IMAGE" || build >&2
 
 # Login, settings and history are kept per repository, so that one session
 # cannot plant hooks or instructions for another repository.
-volume="claude-box-$(key "$workdir")"
+volume="claude-box-$(id -u)-$(key "$workdir")"   # users can share a Docker daemon and a folder
 
 # No keys, tokens or shell environment go in. Your commit name and email do,
 # but only when Claude may commit.
@@ -841,7 +849,7 @@ docker rm -f "$box" >/dev/null 2>&1 || true   # in case only the connection to i
 for root in "${roots[@]}"; do
   found=$(changes "$root")
   if [ -n "$found" ]; then
-    echo "claude-box: WARNING: during this session, git data appeared or was replaced in $root:" >&2
+    echo "claude-box: WARNING: during this session, git data appeared or changed in $root:" >&2
     report "$found"
   else
     : > "$(state_file "$root")"
